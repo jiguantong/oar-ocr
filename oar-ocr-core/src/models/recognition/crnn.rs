@@ -17,6 +17,162 @@ pub struct CtcFrame {
     pub probabilities: [f32; 10],
 }
 
+#[inline]
+fn insert_top10_candidate(frame: &mut CtcFrame, id: usize, p: f32, vocabulary: &[char]) {
+    if p <= 0.0 || p < frame.probabilities[9] || !p.is_finite() {
+        return;
+    }
+    let Some(&symbol) = vocabulary.get(id) else {
+        return;
+    };
+    let mut place = 9;
+    while place > 0 && p >= frame.probabilities[place - 1] {
+        frame.probabilities[place] = frame.probabilities[place - 1];
+        frame.symbols[place] = frame.symbols[place - 1];
+        place -= 1;
+    }
+    frame.probabilities[place] = p;
+    frame.symbols[place] = symbol;
+}
+
+#[inline]
+fn extract_row_candidates_slice(slice: &[f32], vocabulary: &[char]) -> CtcFrame {
+    let mut frame = CtcFrame {
+        blank: slice[0],
+        symbols: ['\0'; 10],
+        probabilities: [0.; 10],
+    };
+    let rest = &slice[1..];
+    let mut chunks = rest.chunks_exact(16);
+    let mut base_id = 1usize;
+    for chunk in chunks.by_ref() {
+        let thresh = frame.probabilities[9];
+        let any_hit = if thresh > 0.0 {
+            chunk.iter().fold(false, |acc, &x| acc | (x >= thresh))
+        } else {
+            chunk.iter().fold(false, |acc, &x| acc | (x > 0.0))
+        };
+        if any_hit {
+            for (offset, &p) in chunk.iter().enumerate() {
+                insert_top10_candidate(&mut frame, base_id + offset, p, vocabulary);
+            }
+        }
+        base_id += 16;
+    }
+    for (offset, &p) in chunks.remainder().iter().enumerate() {
+        insert_top10_candidate(&mut frame, base_id + offset, p, vocabulary);
+    }
+    frame
+}
+
+/// Single-pass scan producing both exact `argmax` (matching `Iterator::max_by` with
+/// `partial_cmp().unwrap_or(Equal)`, last-max wins) and exact Top-10 `CtcFrame`.
+#[inline]
+fn scan_row_argmax_and_candidates(
+    row: ndarray::ArrayView1<f32>,
+    vocabulary: &[char],
+    blank_index: usize,
+) -> ((usize, f32), CtcFrame) {
+    let Some(slice) = row.as_slice() else {
+        let mut best_idx = blank_index;
+        let mut best_val = 0.0f32;
+        let mut has_best = false;
+        let mut frame = CtcFrame {
+            blank: if row.is_empty() { 0.0 } else { row[0] },
+            symbols: ['\0'; 10],
+            probabilities: [0.; 10],
+        };
+        for (id, &p) in row.iter().enumerate() {
+            if !has_best
+                || best_val
+                    .partial_cmp(&p)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    != std::cmp::Ordering::Greater
+            {
+                best_idx = id;
+                best_val = p;
+                has_best = true;
+            }
+            if id > 0 {
+                insert_top10_candidate(&mut frame, id, p, vocabulary);
+            }
+        }
+        return ((best_idx, best_val), frame);
+    };
+
+    if slice.is_empty() {
+        return (
+            (blank_index, 0.0),
+            CtcFrame {
+                blank: 0.0,
+                symbols: ['\0'; 10],
+                probabilities: [0.; 10],
+            },
+        );
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_val = slice[0];
+    let mut frame = CtcFrame {
+        blank: slice[0],
+        symbols: ['\0'; 10],
+        probabilities: [0.; 10],
+    };
+
+    let rest = &slice[1..];
+    let mut chunks = rest.chunks_exact(16);
+    let mut base_id = 1usize;
+    for chunk in chunks.by_ref() {
+        // Fast skip is strictly bit-equivalent whenever `best_val > 0.0 && best_val.is_finite()`:
+        // Using `thresh = frame.probabilities[9].min(best_val)` guarantees `thresh` is finite
+        // and `thresh <= min(best_val, frame.probabilities[9])` even if an earlier chunk saw a
+        // NaN followed by a small positive value that reset `best_val` below `probabilities[9]`.
+        // - If `thresh > 0.0`: `!(x < thresh)` is false ONLY for finite `x < thresh`
+        //   (which can neither enter Top-10 nor beat `best_val`; NaN and +Inf take the exact path).
+        // - If `thresh == 0.0`: `!(x <= 0.0)` is false ONLY for finite `x <= 0.0`
+        //   (which can neither enter `p > 0.0` Top-10 nor beat `best_val > 0.0`).
+        let need_scan = if best_val > 0.0 && best_val.is_finite() {
+            let thresh = frame.probabilities[9].min(best_val);
+            if thresh > 0.0 {
+                chunk.iter().fold(false, |acc, &x| acc | !(x < thresh))
+            } else {
+                chunk.iter().fold(false, |acc, &x| acc | !(x <= 0.0))
+            }
+        } else {
+            true
+        };
+        if need_scan {
+            for (offset, &p) in chunk.iter().enumerate() {
+                let id = base_id + offset;
+                if best_val
+                    .partial_cmp(&p)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    != std::cmp::Ordering::Greater
+                {
+                    best_idx = id;
+                    best_val = p;
+                }
+                insert_top10_candidate(&mut frame, id, p, vocabulary);
+            }
+        }
+        base_id += 16;
+    }
+    for (offset, &p) in chunks.remainder().iter().enumerate() {
+        let id = base_id + offset;
+        if best_val
+            .partial_cmp(&p)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            != std::cmp::Ordering::Greater
+        {
+            best_idx = id;
+            best_val = p;
+        }
+        insert_top10_candidate(&mut frame, id, p, vocabulary);
+    }
+
+    ((best_idx, best_val), frame)
+}
+
 pub fn extract_ctc_candidates<S>(
     predictions: &ndarray::ArrayBase<S, ndarray::Ix3>,
     vocabulary: &[char],
@@ -31,28 +187,27 @@ where
             image
                 .axis_iter(ndarray::Axis(0))
                 .map(|row| {
-                    let mut frame = CtcFrame {
-                        blank: row[0],
-                        symbols: ['\0'; 10],
-                        probabilities: [0.; 10],
-                    };
-                    for (id, &p) in row.iter().enumerate().skip(1) {
-                        if p <= 0.0 || p < frame.probabilities[9] || !p.is_finite() {
-                            continue;
+                    if let Some(slice) = row.as_slice() {
+                        if slice.is_empty() {
+                            CtcFrame {
+                                blank: 0.0,
+                                symbols: ['\0'; 10],
+                                probabilities: [0.; 10],
+                            }
+                        } else {
+                            extract_row_candidates_slice(slice, vocabulary)
                         }
-                        let Some(&symbol) = vocabulary.get(id) else {
-                            continue;
+                    } else {
+                        let mut frame = CtcFrame {
+                            blank: row.first().copied().unwrap_or(0.0),
+                            symbols: ['\0'; 10],
+                            probabilities: [0.; 10],
                         };
-                        let mut place = 9;
-                        while place > 0 && p >= frame.probabilities[place - 1] {
-                            frame.probabilities[place] = frame.probabilities[place - 1];
-                            frame.symbols[place] = frame.symbols[place - 1];
-                            place -= 1;
+                        for (id, &p) in row.iter().enumerate().skip(1) {
+                            insert_top10_candidate(&mut frame, id, p, vocabulary);
                         }
-                        frame.probabilities[place] = p;
-                        frame.symbols[place] = symbol;
+                        frame
                     }
-                    frame
                 })
                 .collect()
         })
@@ -75,6 +230,128 @@ mod candidate_tests {
         assert_eq!(frame.blank, 0.05);
         assert!(frame.symbols.contains(vocabulary.last().unwrap()));
         assert_eq!(tensor, before);
+    }
+
+    fn reference_top10_row(row: &[f32], vocabulary: &[char]) -> CtcFrame {
+        let mut frame = CtcFrame {
+            blank: row[0],
+            symbols: ['\0'; 10],
+            probabilities: [0.; 10],
+        };
+        for (id, &p) in row.iter().enumerate().skip(1) {
+            if p <= 0.0 || p < frame.probabilities[9] || !p.is_finite() {
+                continue;
+            }
+            let Some(&symbol) = vocabulary.get(id) else {
+                continue;
+            };
+            let mut place = 9;
+            while place > 0 && p >= frame.probabilities[place - 1] {
+                frame.probabilities[place] = frame.probabilities[place - 1];
+                frame.symbols[place] = frame.symbols[place - 1];
+                place -= 1;
+            }
+            frame.probabilities[place] = p;
+            frame.symbols[place] = symbol;
+        }
+        frame
+    }
+
+    fn reference_argmax(row: &[f32]) -> (usize, f32) {
+        row.iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, &v)| (i, v))
+            .unwrap()
+    }
+
+    #[test]
+    fn single_pass_scan_matches_reference_bit_for_bit() {
+        let vocab_len = 2000usize;
+        let vocabulary: Vec<char> = std::iter::once('\0')
+            .chain((1..vocab_len).map(|i| char::from_u32(0x4E00 + i as u32).unwrap()))
+            .collect();
+
+        // Build diverse tricky rows: sharp softmax, uniform ties, all zeros, negatives,
+        // NaN, +Inf, and longer-than-vocabulary rows.
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        // 1. Realistic sharp softmax with sparse peaks
+        let mut r1 = vec![1e-6f32; vocab_len];
+        r1[0] = 0.92;
+        for (k, idx) in [3, 17, 18, 63, 64, 512, 999, 1500, 1998, 1999].iter().enumerate() {
+            r1[*idx] = 0.001 * (k as f32 + 1.0);
+        }
+        r1[777] = 0.95;
+        rows.push(r1);
+        // 2. Ties across chunk boundaries
+        let mut r2 = vec![0.0001f32; vocab_len];
+        for idx in (0..vocab_len).step_by(31) {
+            r2[idx] = 0.25;
+        }
+        rows.push(r2);
+        // 3. All zeros
+        rows.push(vec![0.0; vocab_len]);
+        // 4. All negatives
+        rows.push(vec![-0.5; vocab_len]);
+        // 5. Blank zero, late positive peaks
+        let mut r5 = vec![0.0; vocab_len];
+        r5[1800] = 0.3;
+        r5[1900] = 0.3;
+        rows.push(r5);
+        // 6. Contains NaN and +Inf
+        let mut r6 = vec![1e-5f32; vocab_len];
+        r6[0] = 0.5;
+        r6[33] = f32::INFINITY;
+        r6[100] = 0.8;
+        r6[500] = f32::NAN;
+        r6[700] = 0.9;
+        rows.push(r6);
+        // 7. Pseudo-random dense rows
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..20 {
+            let mut row = Vec::with_capacity(vocab_len);
+            for _ in 0..vocab_len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let v = ((seed >> 40) as f32) / ((1u32 << 24) as f32);
+                row.push(if v > 0.98 { v } else { v * 1e-4 });
+            }
+            rows.push(row);
+        }
+        // 8. Row wider than vocabulary
+        let mut r_wide = vec![1e-5f32; vocab_len + 32];
+        r_wide[0] = 0.1;
+        r_wide[vocab_len + 5] = 0.99;
+        r_wide[100] = 0.5;
+        rows.push(r_wide);
+        // 9. Top-10 filled >= 0.4, then NaN followed by small positive (0.1) resetting best_val
+        // below probabilities[9], followed in a later chunk by an intermediate value (0.2) that
+        // must still update argmax.
+        let mut r_nan_reset = vec![0.0f32; vocab_len];
+        for i in 1..=10 {
+            r_nan_reset[i] = 0.4 + 0.01 * i as f32;
+        }
+        r_nan_reset[33] = f32::NAN;
+        r_nan_reset[34] = 0.1;
+        r_nan_reset[97] = 0.2;
+        rows.push(r_nan_reset);
+
+        for (case_idx, row) in rows.iter().enumerate() {
+            let view = ndarray::ArrayView1::from(row.as_slice());
+            let ((got_idx, got_val), got_frame) =
+                scan_row_argmax_and_candidates(view, &vocabulary, 0);
+            let (exp_idx, exp_val) = reference_argmax(row);
+            let exp_frame = reference_top10_row(row, &vocabulary);
+            let fast_frame = extract_row_candidates_slice(row, &vocabulary);
+
+            assert_eq!(got_idx, exp_idx, "argmax idx mismatch on case {case_idx}");
+            assert_eq!(
+                got_val.to_bits(),
+                exp_val.to_bits(),
+                "argmax val mismatch on case {case_idx}"
+            );
+            assert_eq!(got_frame, exp_frame, "single-pass frame mismatch on case {case_idx}");
+            assert_eq!(fast_frame, exp_frame, "fast extract frame mismatch on case {case_idx}");
+        }
     }
 }
 
@@ -252,12 +529,15 @@ impl CRNNModel {
     where
         S: ndarray::Data<Elem = f32> + Sync,
     {
+        if self.retain_ctc_candidates {
+            return self.postprocess_with_candidates(predictions, return_positions);
+        }
         if return_positions {
             // Decode CTC predictions with character positions and column indices
             let (texts, scores, char_positions, char_col_indices, sequence_lengths) =
                 self.decoder.apply_with_positions(predictions);
             CRNNModelOutput {
-                ctc_candidates: self.candidates(predictions),
+                ctc_candidates: Vec::new(),
                 texts,
                 scores,
                 char_positions,
@@ -268,7 +548,7 @@ impl CRNNModel {
             // Decode CTC predictions without positions
             let (texts, scores) = self.decoder.apply(predictions);
             CRNNModelOutput {
-                ctc_candidates: self.candidates(predictions),
+                ctc_candidates: Vec::new(),
                 texts,
                 scores,
                 char_positions: Vec::new(),
@@ -279,14 +559,93 @@ impl CRNNModel {
         }
     }
 
-    fn candidates<S>(&self, predictions: &ndarray::ArrayBase<S, ndarray::Ix3>) -> Vec<Vec<CtcFrame>>
+    fn postprocess_with_candidates<S>(
+        &self,
+        predictions: &ndarray::ArrayBase<S, ndarray::Ix3>,
+        return_positions: bool,
+    ) -> CRNNModelOutput
     where
         S: ndarray::Data<Elem = f32> + Sync,
     {
-        if !self.retain_ctc_candidates {
-            return Vec::new();
+        let batch_size = predictions.shape()[0];
+        if predictions.is_empty() {
+            return CRNNModelOutput {
+                ctc_candidates: (0..batch_size).map(|_| Vec::new()).collect(),
+                texts: Vec::new(),
+                scores: Vec::new(),
+                char_positions: Vec::new(),
+                char_col_indices: Vec::new(),
+                sequence_lengths: if return_positions {
+                    Vec::new()
+                } else {
+                    vec![predictions.shape()[1]; batch_size]
+                },
+            };
         }
-        extract_ctc_candidates(predictions, self.decoder.get_character_list())
+
+        let vocabulary = self.decoder.get_character_list();
+        let blank_index = self.decoder.get_blank_index();
+        let per: Vec<_> = (0..batch_size)
+            .into_par_iter()
+            .map(|batch_idx| {
+                let image = predictions.index_axis(ndarray::Axis(0), batch_idx);
+                let seq_len = image.shape()[0];
+                let mut sequence_idx = Vec::with_capacity(seq_len);
+                let mut sequence_prob = Vec::with_capacity(seq_len);
+                let mut frames = Vec::with_capacity(seq_len);
+                for row in image.outer_iter() {
+                    let ((idx, prob), frame) =
+                        scan_row_argmax_and_candidates(row, vocabulary, blank_index);
+                    sequence_idx.push(idx);
+                    sequence_prob.push(prob);
+                    frames.push(frame);
+                }
+                if return_positions {
+                    let (text, score, pos, cols, len) = self
+                        .decoder
+                        .collapse_sequence_with_positions(&sequence_idx, &sequence_prob);
+                    (frames, text, score, pos, cols, len)
+                } else {
+                    let (text, score) = self.decoder.collapse_sequence(&sequence_idx, &sequence_prob);
+                    (frames, text, score, Vec::new(), Vec::new(), seq_len)
+                }
+            })
+            .collect();
+
+        let mut ctc_candidates = Vec::with_capacity(batch_size);
+        let mut texts = Vec::with_capacity(batch_size);
+        let mut scores = Vec::with_capacity(batch_size);
+        let mut char_positions = if return_positions {
+            Vec::with_capacity(batch_size)
+        } else {
+            Vec::new()
+        };
+        let mut char_col_indices = if return_positions {
+            Vec::with_capacity(batch_size)
+        } else {
+            Vec::new()
+        };
+        let mut sequence_lengths = Vec::with_capacity(batch_size);
+
+        for (frames, text, score, pos, cols, len) in per {
+            ctc_candidates.push(frames);
+            texts.push(text);
+            scores.push(score);
+            if return_positions {
+                char_positions.push(pos);
+                char_col_indices.push(cols);
+            }
+            sequence_lengths.push(len);
+        }
+
+        CRNNModelOutput {
+            ctc_candidates,
+            texts,
+            scores,
+            char_positions,
+            char_col_indices,
+            sequence_lengths,
+        }
     }
 
     /// Runs the complete forward pass: preprocess -> infer -> postprocess.
