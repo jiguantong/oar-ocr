@@ -433,6 +433,83 @@ impl CTCLabelDecode {
         self.base.character.len()
     }
 
+    /// Collapses a single precomputed `(argmax_idx, argmax_prob)` sequence with positions.
+    ///
+    /// Shared by [`Self::apply_with_positions`] and single-pass candidate decoding so both
+    /// produce bit-identical text, confidence scores, and character positions.
+    pub(crate) fn collapse_sequence_with_positions(
+        &self,
+        sequence_idx: &[usize],
+        sequence_prob: &[f32],
+    ) -> (String, f32, Vec<f32>, Vec<usize>, usize) {
+        let seq_len_usize = sequence_idx.len();
+        let seq_len = seq_len_usize as f32;
+        let mut filtered_prob = Vec::with_capacity(seq_len_usize);
+        let mut filtered_timesteps = Vec::with_capacity(seq_len_usize);
+        let mut char_list: Vec<char> = Vec::with_capacity(seq_len_usize);
+        let mut prev_idx = self.blank_index;
+        for (i, &idx) in sequence_idx.iter().enumerate() {
+            if idx != self.blank_index
+                && idx != prev_idx
+                && let Some(&ch) = self.base.character.get(idx)
+            {
+                char_list.push(ch);
+                filtered_prob.push(sequence_prob[i]);
+                filtered_timesteps.push(i);
+            }
+            prev_idx = idx;
+        }
+
+        let mean_conf = if filtered_prob.is_empty() {
+            0.0
+        } else {
+            filtered_prob.iter().sum::<f32>() / filtered_prob.len() as f32
+        };
+
+        let char_positions: Vec<f32> = filtered_timesteps
+            .iter()
+            .map(|&timestep| timestep as f32 / seq_len)
+            .collect();
+
+        let text: String = char_list.iter().collect();
+        (
+            text,
+            mean_conf,
+            char_positions,
+            filtered_timesteps,
+            seq_len_usize,
+        )
+    }
+
+    /// Collapses a single precomputed `(argmax_idx, argmax_prob)` sequence without positions.
+    pub(crate) fn collapse_sequence(
+        &self,
+        sequence_idx: &[usize],
+        sequence_prob: &[f32],
+    ) -> (String, f32) {
+        let mut filtered_prob = Vec::with_capacity(sequence_idx.len());
+        let mut text = String::with_capacity(sequence_idx.len());
+        let mut prev_idx = self.blank_index;
+        for (i, &idx) in sequence_idx.iter().enumerate() {
+            if idx != self.blank_index
+                && idx != prev_idx
+                && let Some(&ch) = self.base.character.get(idx)
+            {
+                text.push(ch);
+                filtered_prob.push(sequence_prob[i]);
+            }
+            prev_idx = idx;
+        }
+
+        let mean_conf = if filtered_prob.is_empty() {
+            0.0
+        } else {
+            filtered_prob.iter().sum::<f32>() / filtered_prob.len() as f32
+        };
+
+        (text, mean_conf)
+    }
+
     /// Applies the CTC decoder to a tensor of model predictions with character position tracking.
     ///
     /// This method handles the special requirements of CTC decoding and additionally tracks
@@ -468,7 +545,6 @@ impl CTCLabelDecode {
             .map(|batch_idx| {
                 let preds = pred.index_axis(ndarray::Axis(0), batch_idx);
                 let seq_len_usize = preds.shape()[0];
-                let seq_len = seq_len_usize as f32;
 
                 let mut sequence_idx = Vec::with_capacity(seq_len_usize);
                 let mut sequence_prob = Vec::with_capacity(seq_len_usize);
@@ -483,49 +559,7 @@ impl CTCLabelDecode {
                     }
                 }
 
-                // Single CTC collapse pass (timestep == sequence position): drop
-                // blanks and consecutive duplicates and map to glyphs in one go,
-                // avoiding the `selection` scratch vector and two extra passes.
-                // `prev_idx` is updated on every step (blanks included), so dedup
-                // runs on the raw indices exactly as before. Pushing char/prob/
-                // timestep together keeps an out-of-vocab index from desyncing
-                // `char_list` from `char_positions` and corrupting word boxes.
-                let mut filtered_prob = Vec::with_capacity(sequence_idx.len());
-                let mut filtered_timesteps = Vec::with_capacity(sequence_idx.len());
-                let mut char_list: Vec<char> = Vec::with_capacity(sequence_idx.len());
-                let mut prev_idx = self.blank_index;
-                for (i, &idx) in sequence_idx.iter().enumerate() {
-                    if idx != self.blank_index
-                        && idx != prev_idx
-                        && let Some(&ch) = self.base.character.get(idx)
-                    {
-                        char_list.push(ch);
-                        filtered_prob.push(sequence_prob[i]);
-                        filtered_timesteps.push(i);
-                    }
-                    prev_idx = idx;
-                }
-
-                let mean_conf = if filtered_prob.is_empty() {
-                    0.0
-                } else {
-                    filtered_prob.iter().sum::<f32>() / filtered_prob.len() as f32
-                };
-
-                // Calculate normalized character positions (0.0 to 1.0)
-                let char_positions: Vec<f32> = filtered_timesteps
-                    .iter()
-                    .map(|&timestep| timestep as f32 / seq_len)
-                    .collect();
-
-                let text: String = char_list.iter().collect();
-                (
-                    text,
-                    mean_conf,
-                    char_positions,
-                    filtered_timesteps,
-                    seq_len_usize,
-                )
+                self.collapse_sequence_with_positions(&sequence_idx, &sequence_prob)
             })
             .collect();
 
@@ -600,33 +634,7 @@ impl CTCLabelDecode {
                     }
                 }
 
-                // Single CTC collapse pass: drop blanks and consecutive duplicates
-                // and map to glyphs in one go, avoiding the `selection` scratch
-                // vector and two extra passes. `prev_idx` is updated on every step
-                // (blanks included), so dedup runs on the raw indices exactly as
-                // before. Only count a prob when its glyph lands in `text`, else an
-                // out-of-vocab index would inflate `mean_conf`.
-                let mut filtered_prob = Vec::with_capacity(sequence_idx.len());
-                let mut text = String::with_capacity(sequence_idx.len());
-                let mut prev_idx = self.blank_index;
-                for (i, &idx) in sequence_idx.iter().enumerate() {
-                    if idx != self.blank_index
-                        && idx != prev_idx
-                        && let Some(&ch) = self.base.character.get(idx)
-                    {
-                        text.push(ch);
-                        filtered_prob.push(sequence_prob[i]);
-                    }
-                    prev_idx = idx;
-                }
-
-                let mean_conf = if filtered_prob.is_empty() {
-                    0.0
-                } else {
-                    filtered_prob.iter().sum::<f32>() / filtered_prob.len() as f32
-                };
-
-                (text, mean_conf)
+                self.collapse_sequence(&sequence_idx, &sequence_prob)
             })
             .unzip();
 
