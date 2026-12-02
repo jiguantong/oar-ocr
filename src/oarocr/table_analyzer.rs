@@ -385,7 +385,9 @@ impl<'a> TableAnalyzer<'a> {
 
         let (table_type, classification_confidence) =
             if let Some(cls_adapter) = self.table_classification_adapter {
-                let input = ImageTaskInput::new(vec![(*table_for_recognition).clone()]);
+                let input = ImageTaskInput::from_arc_images(vec![std::sync::Arc::clone(
+                    &table_for_recognition,
+                )]);
                 if let Ok(cls_result) = cls_adapter.execute(input, None)
                     && let Some(classifications) = cls_result.classifications.first()
                     && let Some(top_cls) = classifications.first()
@@ -484,7 +486,9 @@ impl<'a> TableAnalyzer<'a> {
 
         match structure_adapter {
             Some(adapter) => {
-                let input = ImageTaskInput::new(vec![(*table_for_recognition).clone()]);
+                let input = ImageTaskInput::from_arc_images(vec![std::sync::Arc::clone(
+                    &table_for_recognition,
+                )]);
                 match adapter.execute(input, None) {
                     Ok(table_result) => {
                         if let Some((structure, bboxes, structure_score)) = table_result

@@ -150,8 +150,7 @@ pub(crate) fn correct_image_orientation(
     image: Arc<image::RgbImage>,
     orientation_adapter: &DocumentOrientationAdapter,
 ) -> Result<(Arc<image::RgbImage>, Option<OrientationCorrection>), OCRError> {
-    // Adapter boundary: must clone to transfer ownership
-    let input = ImageTaskInput::new(vec![(*image).clone()]);
+    let input = ImageTaskInput::from_arc_images(vec![Arc::clone(&image)]);
     let output = orientation_adapter.execute(input, None)?;
 
     let class_id = output
